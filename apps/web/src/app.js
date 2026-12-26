@@ -3547,7 +3547,7 @@ app.get('/settings', async (c) => {
                 lastSynced: hdtiltAccount?.last_synced_at ?? null,
                 notice:
                   c.req.query('hdtilt') === 'connected'
-                    ? 'hdtilt connected — your playlists were imported.'
+                    ? 'hdtilt connected — importing your playlists now; they appear here in a moment (refresh).'
                     : c.req.query('hdtilt') === 'disconnected'
                       ? 'hdtilt disconnected.'
                       : c.req.query('hdtilt') === 'synced'
@@ -3686,7 +3686,12 @@ app.get('/oauth/hdtilt/callback', async (c) => {
       refreshToken: t.refresh_token ? auth.seal(t.refresh_token, user.id) : null,
       expiresAt: hdtiltExpiryFrom(t.expires_in),
     });
-    await pullHdtiltLibrary(user).catch((err) => console.warn('[hdtilt] first pull:', err.message));
+    // Don't block the redirect on the import. A large library -- a 50k-channel
+    // line pulled through the Xtream API -- takes many seconds, and waiting for it
+    // here reads as a hang on the Allow click. The link is saved; pull in the
+    // background and redirect now. The lines appear as it finishes, and a re-Sync
+    // or reconnect completes it if a restart interrupts the first pull.
+    void pullHdtiltLibrary(user).catch((err) => console.warn('[hdtilt] first pull:', err.message));
     return hdtiltBack(c, null, 'connected');
   } catch (err) {
     return hdtiltBack(c, err.message || 'hdtilt connection failed');
