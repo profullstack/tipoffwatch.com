@@ -67,6 +67,20 @@ function humaniseFetchError(err) {
   return m;
 }
 
+/**
+ * A status that means "your IP is not welcome" rather than "this list is wrong".
+ *
+ * Many IPTV panels refuse a datacenter IP outright: 403/429/451 are the standard
+ * forbiddings, and some answer with a vendor-custom code above the real HTTP range
+ * -- the one that prompted this is `884` from an nginx panel (`4kmedia.us`), which
+ * the same line serves fine to a home connection. Those are worth retrying through
+ * the fleet's residential egress. A plain 404 or 401 is the provider answering
+ * honestly (wrong address, bad credential) and must NOT trigger a retry, so a typo
+ * never drags a whole catalogue over a home uplink.
+ */
+export const looksIpBlocked = (status) =>
+  status === 403 || status === 429 || status === 451 || status > 599;
+
 export async function importPlaylist({ userId, playlistId = null, url, label, knownHash = null }) {
   if (!config.playlists.enabled) throw new Error('playlists are not configured');
 
@@ -185,10 +199,20 @@ export async function importPlaylist({ userId, playlistId = null, url, label, kn
   /** The file the body landed in. Not `parsed` -- that name is the URL, above. */
   let spilled = null;
   try {
-    const res = await fetch(url, {
-      signal: AbortSignal.timeout(60_000),
-      headers: { 'user-agent': 'curl/8.5.0 (+https://tipoffwatch.com)' },
-    });
+    const headers = { 'user-agent': 'curl/8.5.0 (+https://tipoffwatch.com)' };
+    const pull = (proxy) =>
+      fetch(url, { signal: AbortSignal.timeout(60_000), headers, ...(proxy ? { proxy } : {}) });
+
+    // Direct first: the common case, and it keeps other people's catalogues off
+    // our home uplink. Only when a provider blocks our datacenter IP (see
+    // looksIpBlocked -- 403/429/451 or a vendor-custom code like 884) do we retry
+    // once through the residential egress, which the line accepts because it is a
+    // home IP. A 404/401 is left to stand as the honest answer it is.
+    let res = await pull(null);
+    if (!res.ok && looksIpBlocked(res.status) && config.sports.proxyUrl) {
+      res.body?.cancel().catch(() => {});
+      res = await pull(config.sports.proxyUrl);
+    }
     if (!res.ok) throw new Error(`the provider answered ${res.status}`);
 
     // Only when an operator has actually set a ceiling. Checked before reading so
