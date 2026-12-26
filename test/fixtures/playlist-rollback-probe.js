@@ -79,7 +79,9 @@ mock.module('@tipoff/db/queries', () => ({
     }
     return stored;
   },
-  // A failed ADD removes the row it created. An edit never reaches this.
+  // Nothing in importPlaylist deletes on failure any more -- a failed add is kept
+  // so it can be seen and retried. This stays a faithful stub in case that
+  // changes: if a regression starts deleting again, the add assertions catch it.
   deletePlaylist: async () => {
     row = null;
   },
@@ -102,6 +104,16 @@ const serveOnly = (url) => {
 const attempt = async (url, label = 'My line') => {
   try {
     await importPlaylist({ userId: 'u1', playlistId: ROW_ID, url, label });
+    return null;
+  } catch (err) {
+    return err.message;
+  }
+};
+
+// An ADD (no id), the way the add form posts it. A failing one must keep the row.
+const attemptAdd = async (url, label = 'New line') => {
+  try {
+    await importPlaylist({ userId: 'u1', url, label });
     return null;
   } catch (err) {
     return err.message;
@@ -135,5 +147,30 @@ row = { user_id: 'u1', label: 'My line', source_url: seal(GOOD), last_error: nul
 globalThis.fetch = async () => new Response('down', { status: 500 });
 out.sameUrlMessage = await attempt(GOOD);
 out.storedAfterSameUrl = open(row.source_url);
+
+// A brand-new add whose provider does not answer is KEPT, not deleted: the whole
+// point of this change. "Adding a new one doesn't save" was this row vanishing.
+row = null;
+const NEW = 'http://new.example.test/playlist/me/secret/m3u';
+globalThis.fetch = async () => new Response('nope', { status: 503 });
+out.addFailureMessage = await attemptAdd(NEW, 'New line');
+out.rowAfterFailedAdd = row ? open(row.source_url) : null;
+out.errorAfterFailedAdd = row?.last_error ?? null;
+
+// A line that is ALREADY failing (a dead provider) can be pointed at a new
+// address even if the new one does not answer on the first try: there is no
+// working credential to protect, so the new address stands.
+const DEAD = 'http://dead.example.test/playlist/me/secret/m3u';
+const REPLACEMENT = 'http://replacement.example.test/playlist/me/secret/m3u';
+row = {
+  id: ROW_ID,
+  user_id: 'u1',
+  label: 'Dead line',
+  source_url: seal(DEAD),
+  last_error: 'the provider answered 884',
+};
+globalThis.fetch = async () => new Response('nope', { status: 502 });
+out.replaceDeadMessage = await attempt(REPLACEMENT, 'Dead line');
+out.storedAfterReplaceDead = open(row.source_url);
 
 console.log(JSON.stringify(out));

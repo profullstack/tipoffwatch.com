@@ -43,6 +43,30 @@ export { playlistSource } from './source.js';
  * trace, because every one of them is something they can act on: a typo in the URL,
  * an expired line, a provider that is down.
  */
+/**
+ * Turn a raw fetch/DNS error into a line a reader can act on.
+ *
+ * A provider that is simply gone shows up as `getaddrinfo ENOTFOUND host` -- which
+ * is what every one of the dead IPTV hosts in production reads as -- and that is
+ * noise to a reader. A non-OK HTTP status is left as-is ("the provider answered
+ * 884"): it is already short, and the number is the one fact worth keeping when a
+ * panel answers with something non-standard.
+ */
+function humaniseFetchError(err) {
+  const m = String(err?.message ?? err);
+  if (/ENOTFOUND|EAI_AGAIN|getaddrinfo/i.test(m)) {
+    return "we could not find that address — the provider's domain is not responding";
+  }
+  if (/ECONNREFUSED/i.test(m)) return 'the provider refused the connection';
+  if (/ECONNRESET|EPIPE|socket hang up|other side closed/i.test(m)) {
+    return 'the connection to the provider dropped';
+  }
+  if (/certificate|self-signed|TLS|SSL|unable to verify/i.test(m)) {
+    return "the provider's security certificate could not be verified";
+  }
+  return m;
+}
+
 export async function importPlaylist({ userId, playlistId = null, url, label, knownHash = null }) {
   if (!config.playlists.enabled) throw new Error('playlists are not configured');
 
@@ -86,9 +110,6 @@ export async function importPlaylist({ userId, playlistId = null, url, label, kn
   // second provider would wipe the channels of their first: the channel and status
   // writers fall back to "their first list" when given no id.
   const targetId = saved?.id ?? playlistId ?? null;
-  // Whether this call CREATED the row, as opposed to editing one that existed.
-  // Only a row we made may be removed when the import fails.
-  const addedRow = !playlistId;
 
   /**
    * Put back the address that was working, and say which one failed.
@@ -99,32 +120,42 @@ export async function importPlaylist({ userId, playlistId = null, url, label, kn
    */
   const restorePrevious = async () => {
     /*
-     * An ADD that failed leaves nothing behind.
+     * An ADD that failed is KEPT, not deleted.
      *
-     * There is no previous address to put back -- this row did not exist a moment
-     * ago -- so undoing it means removing the row entirely. Without this a typo
-     * while adding a second provider leaves a permanent broken list on the
-     * settings page that the reader has to notice and remove by hand, which is the
-     * same class of mess the rollback below was written to prevent, arrived at
-     * from the other direction.
-     *
-     * Deleted by id, and only the row this call created.
+     * Deleting it was meant to spare the reader a broken row they would have to
+     * remove by hand -- but it made a far worse bug: a provider that does not
+     * answer on the first try (a line that is briefly down, or one typed while the
+     * host is flapping) meant the add silently did nothing at all. Reported as
+     * "adding a new one doesn't save", which is exactly right. A new add has no
+     * earlier working address to protect, so the row stays with its error on it,
+     * the settings page shows it, and the poller retries it on a backoff.
      */
-    if (!previous) {
-      if (addedRow && targetId) await q.deletePlaylist(userId, targetId);
-      return false;
-    }
+    if (!previous) return 'kept';
     // Compared unsealed: seal() carries a random nonce, so two ciphertexts of the
     // same URL never match and a ciphertext comparison would always roll back.
     const before = open(previous.source_url, userId);
-    if (!before || before === url) return false;
+    // A refresh, or a re-save of the same address, has nothing to roll back to --
+    // and claiming "your previous address is still saved" when it never moved
+    // would be a lie. It stays a plain failure.
+    if (!before || before === url) return 'same';
+    /*
+     * The previous line was ALREADY failing, so there is no working credential to
+     * put back. Let the reader's new address stand even if it did not answer yet:
+     * snapping back to a dead provider they are trying to replace is the other
+     * half of "I can't change my list". (The dead IPTV host that prompted this had
+     * 1.4M channels stored but its domain no longer resolves at all.)
+     */
+    if (previous.last_error) return 'kept';
+    // A line that WAS working, edited to an address that does not answer: put the
+    // working one back untouched, so a typo never costs the reader a sealed
+    // credential they cannot read back.
     await q.savePlaylist({
       userId,
       playlistId: targetId,
       label: previous.label,
       sourceUrl: previous.source_url,
     });
-    return true;
+    return 'restored';
   };
 
   /*
@@ -182,14 +213,22 @@ export async function importPlaylist({ userId, playlistId = null, url, label, kn
       },
     });
   } catch (err) {
-    const message = err.name === 'TimeoutError' ? 'the provider did not respond' : err.message;
-    const restored = await restorePrevious();
+    const message =
+      err.name === 'TimeoutError' ? 'the provider did not respond' : humaniseFetchError(err);
+    const outcome = await restorePrevious();
     await q.markPlaylistError({ userId, playlistId: targetId, error: message });
-    throw new Error(
-      restored
-        ? `Could not read that list: ${message}. Your previous address is still saved.`
-        : `Could not read that list: ${message}`,
-    );
+    if (outcome === 'restored') {
+      throw new Error(
+        `Could not read that list: ${message}. Your previous address is still saved.`,
+      );
+    }
+    if (outcome === 'kept') {
+      // Saved -- the fetch is what failed. Say so, or it reads as "nothing happened".
+      throw new Error(
+        `Saved your address, but we could not read the list yet: ${message}. We will keep checking — edit or remove it below.`,
+      );
+    }
+    throw new Error(`Could not read that list: ${message}`);
   }
 
   // Hash the body before parsing it. The provider offers no conditional request --
@@ -256,17 +295,23 @@ export async function importPlaylist({ userId, playlistId = null, url, label, kn
       // Reached something, but not a playlist. Same rollback as a failed fetch: a
       // URL that answers with a login page is a typo like any other. The delete
       // that opened the transaction went back with it, so the old rows stand.
-      const restored = await restorePrevious();
+      const outcome = await restorePrevious();
       await q.markPlaylistError({
         userId,
         playlistId: targetId,
         error: 'no channels found in that file',
       });
-      throw new Error(
-        restored
-          ? 'No channels found in that file — is it an M3U playlist? Your previous address is still saved.'
-          : 'No channels found in that file — is it an M3U playlist?',
-      );
+      if (outcome === 'restored') {
+        throw new Error(
+          'No channels found in that file — is it an M3U playlist? Your previous address is still saved.',
+        );
+      }
+      if (outcome === 'kept') {
+        throw new Error(
+          'Saved your address, but that file had no channels — is it an M3U playlist? We will keep checking; edit or remove it below.',
+        );
+      }
+      throw new Error('No channels found in that file — is it an M3U playlist?');
     }
 
     await q.markPlaylistFresh({
