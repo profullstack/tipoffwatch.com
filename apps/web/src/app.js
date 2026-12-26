@@ -79,6 +79,24 @@ import {
   stateMatches as coinpayStateMatches,
 } from './lib/coinpay-signin.js';
 import { finishSignIn as finishCoinpaySignIn } from '@profullstack/coinpay-onboard/oauth';
+import {
+  authorizeUrl as hdtiltAuthorizeUrl,
+  CONNECT_PATH as HDTILT_CONNECT_PATH,
+  decodePending as decodeHdtiltPending,
+  encodePending as encodeHdtiltPending,
+  exchangeCode as hdtiltExchangeCode,
+  expiryFrom as hdtiltExpiryFrom,
+  fetchLibrary as hdtiltFetchLibrary,
+  hdtiltConfig,
+  newPendingAuth as newHdtiltPending,
+  OAUTH_COOKIE as HDTILT_COOKIE,
+  OAUTH_COOKIE_MAX_AGE as HDTILT_COOKIE_MAX_AGE,
+  OAUTH_COOKIE_PATH as HDTILT_COOKIE_PATH,
+  refreshAccess as hdtiltRefreshAccess,
+  revoke as hdtiltRevoke,
+  SETTINGS_PATH as HDTILT_SETTINGS_PATH,
+  stateMatches as hdtiltStateMatches,
+} from './lib/hdtilt-connect.js';
 import { buildCalendar } from './lib/ics.js';
 import { agentName, leaderboard } from './lib/leaderboard.js';
 import { MAX_TILES, parseChannelIds } from './lib/multiview.js';
@@ -2874,7 +2892,8 @@ app.get('/api/v1/coinpay/oauth/callback', async (c) => {
       redirectUri: coinpayRedirectUri(cfg),
       base: cfg.issuer,
     });
-    openprofileUrl = typeof r.userinfo?.openprofile_url === 'string' ? r.userinfo.openprofile_url : null;
+    openprofileUrl =
+      typeof r.userinfo?.openprofile_url === 'string' ? r.userinfo.openprofile_url : null;
     pass = r.pass ?? r.userinfo?.pass ?? null;
     claims = {
       sub: r.sub,
@@ -2913,7 +2932,10 @@ app.get('/api/v1/coinpay/oauth/callback', async (c) => {
     try {
       await saveOpenProfileContact(profiles, String(resolved.userId), openprofileUrl);
     } catch (err) {
-      console.warn('[coinpay-signin] OpenProfile import skipped:', err instanceof Error ? err.message : err);
+      console.warn(
+        '[coinpay-signin] OpenProfile import skipped:',
+        err instanceof Error ? err.message : err,
+      );
     }
   }
   if (pending.mode === 'connect') return back(`${COINPAY_SETTINGS_PATH}?coinpay=connected`);
@@ -3390,6 +3412,8 @@ app.get('/settings', async (c) => {
     ? await q.coinpayIdentityByUser(user.id).catch(() => null)
     : null;
   const livePass = playlists.some((p) => p.managed) ? await q.activeLivePass(user.id) : null;
+  const hdtiltCfg = hdtiltConfig();
+  const hdtiltAccount = hdtiltCfg ? await q.getHdtiltAccount(user.id).catch(() => null) : null;
   const added = c.req.query('playlist');
   /*
    * Three outcomes, not one count.
@@ -3516,9 +3540,189 @@ app.get('/settings', async (c) => {
               }
             : null
         }
+        hdtilt={
+          hdtiltCfg
+            ? {
+                connected: Boolean(hdtiltAccount),
+                lastSynced: hdtiltAccount?.last_synced_at ?? null,
+                notice:
+                  c.req.query('hdtilt') === 'connected'
+                    ? 'hdtilt connected — your playlists were imported.'
+                    : c.req.query('hdtilt') === 'disconnected'
+                      ? 'hdtilt disconnected.'
+                      : c.req.query('hdtilt') === 'synced'
+                        ? 'Synced your hdtilt playlists.'
+                        : null,
+                error: c.req.query('hdtilt_error')?.slice(0, 300) ?? null,
+              }
+            : null
+        }
       />,
     ),
   );
+});
+
+/* -------------------------------------------------------------- hdtilt -- */
+
+/**
+ * Turn an hdtilt library source into a URL importPlaylist understands.
+ *
+ * hdtilt stores a source as a string, an `{ url }`, or an Xtream login
+ * `{ server, username, password }`. For the last we build a get.php M3U URL --
+ * and if that panel forbids the raw M3U (884), importPlaylist's Xtream-API
+ * fallback (0.29.0) still loads it.
+ */
+function hdtiltSourceToUrl(source) {
+  if (typeof source === 'string') return source;
+  if (!source || typeof source !== 'object') return null;
+  if (typeof source.url === 'string') return source.url;
+  const { server, username, password } = source;
+  if (server && username && password) {
+    const base = String(server).replace(/\/+$/, '');
+    return `${base}/get.php?username=${encodeURIComponent(username)}&password=${encodeURIComponent(password)}&type=m3u_plus&output=ts`;
+  }
+  return null;
+}
+
+/**
+ * Pull the reader's hdtilt library and mirror each entry as a playlist.
+ *
+ * Refreshes the access token ahead of expiry. Dedupes by label so a re-pull
+ * updates the same row instead of piling up copies; one bad line is recorded on
+ * its own row and does not stop the rest.
+ */
+async function pullHdtiltLibrary(user) {
+  const cfg = hdtiltConfig();
+  if (!cfg) throw new Error('hdtilt connect is off');
+  const acct = await q.getHdtiltAccount(user.id);
+  if (!acct) throw new Error('hdtilt is not connected');
+  let access = auth.open(acct.access_token, user.id);
+  if (!access) throw new Error('That hdtilt connection could not be read. Reconnect it.');
+  const refresh = acct.refresh_token ? auth.open(acct.refresh_token, user.id) : null;
+
+  let lib;
+  try {
+    lib = await hdtiltFetchLibrary(cfg, access);
+  } catch (err) {
+    if (err?.code === 'expired' && refresh) {
+      const t = await hdtiltRefreshAccess(cfg, refresh);
+      access = t.access_token;
+      await q.updateHdtiltTokens({
+        userId: user.id,
+        accessToken: auth.seal(access, user.id),
+        refreshToken: auth.seal(t.refresh_token ?? refresh, user.id),
+        expiresAt: hdtiltExpiryFrom(t.expires_in),
+      });
+      lib = await hdtiltFetchLibrary(cfg, access);
+    } else throw err;
+  }
+
+  const playlists = Array.isArray(lib?.data?.playlists) ? lib.data.playlists : [];
+  const existing = await q.getPlaylists(user.id);
+  const byLabel = new Map(existing.map((p) => [p.label, p]));
+  let imported = 0;
+  for (const p of playlists) {
+    const url = hdtiltSourceToUrl(p.source);
+    if (!url) continue;
+    const label = String(p.name || 'hdtilt').slice(0, 120);
+    const match = byLabel.get(label);
+    try {
+      await importPlaylist({ userId: user.id, playlistId: match?.id ?? null, url, label });
+      imported++;
+    } catch {
+      // Recorded on the row by importPlaylist; one dead line does not stop the rest.
+    }
+  }
+  await q.markHdtiltSynced({ userId: user.id, libraryVersion: lib?.version ?? null });
+  return { imported, total: playlists.length };
+}
+
+const hdtiltBack = (c, err, ok = 'connected') =>
+  c.redirect(
+    err
+      ? `${HDTILT_SETTINGS_PATH}?hdtilt_error=${encodeURIComponent(err)}#hdtilt`
+      : `${HDTILT_SETTINGS_PATH}?hdtilt=${ok}#hdtilt`,
+    303,
+  );
+
+// Start the OAuth flow. The library carries provider logins we seal per reader,
+// so the vault must be unlocked first -- same bar as adding a line by hand.
+app.get(HDTILT_CONNECT_PATH, async (c) => {
+  const user = requireUser(c);
+  const cfg = hdtiltConfig();
+  if (!cfg) return hdtiltBack(c, 'hdtilt connect is off');
+  if (!auth.canSealFor(user.id)) return c.redirect('/settings?vault=locked#key-vault', 303);
+  const pending = newHdtiltPending(c.req.query('next'));
+  setCookie(c, HDTILT_COOKIE, encodeHdtiltPending(pending), {
+    httpOnly: true,
+    secure: true,
+    sameSite: 'Lax',
+    path: HDTILT_COOKIE_PATH,
+    maxAge: HDTILT_COOKIE_MAX_AGE,
+  });
+  return c.redirect(hdtiltAuthorizeUrl(cfg, pending), 302);
+});
+
+app.get('/oauth/hdtilt/callback', async (c) => {
+  const user = requireUser(c);
+  const cfg = hdtiltConfig();
+  const pending = decodeHdtiltPending(getCookie(c, HDTILT_COOKIE));
+  setCookie(c, HDTILT_COOKIE, '', { path: HDTILT_COOKIE_PATH, maxAge: 0 });
+  if (!cfg) return hdtiltBack(c, 'hdtilt connect is off');
+  const oauthError = c.req.query('error');
+  if (oauthError) return hdtiltBack(c, `hdtilt: ${oauthError}`);
+  if (!pending || !hdtiltStateMatches(pending.state, c.req.query('state') ?? '')) {
+    return hdtiltBack(c, 'That hdtilt sign-in could not be verified. Try again.');
+  }
+  const code = c.req.query('code');
+  if (!code) return hdtiltBack(c, 'hdtilt did not return a code.');
+  if (!auth.canSealFor(user.id)) return c.redirect('/settings?vault=locked#key-vault', 303);
+  try {
+    const t = await hdtiltExchangeCode(cfg, code, pending.verifier);
+    if (!t?.access_token) return hdtiltBack(c, 'hdtilt did not return a token.');
+    await q.saveHdtiltAccount({
+      userId: user.id,
+      accessToken: auth.seal(t.access_token, user.id),
+      refreshToken: t.refresh_token ? auth.seal(t.refresh_token, user.id) : null,
+      expiresAt: hdtiltExpiryFrom(t.expires_in),
+    });
+    await pullHdtiltLibrary(user).catch((err) => console.warn('[hdtilt] first pull:', err.message));
+    return hdtiltBack(c, null, 'connected');
+  } catch (err) {
+    return hdtiltBack(c, err.message || 'hdtilt connection failed');
+  }
+});
+
+app.post('/api/hdtilt/sync', async (c) => {
+  const user = requireUser(c);
+  try {
+    await pullHdtiltLibrary(user);
+    return respond(c, {
+      json: { ok: true },
+      redirectTo: `${HDTILT_SETTINGS_PATH}?hdtilt=synced#hdtilt`,
+    });
+  } catch (err) {
+    return respond(c, {
+      json: { error: err.message },
+      status: 400,
+      redirectTo: `${HDTILT_SETTINGS_PATH}?hdtilt_error=${encodeURIComponent(err.message)}#hdtilt`,
+    });
+  }
+});
+
+app.post('/api/hdtilt/disconnect', async (c) => {
+  const user = requireUser(c);
+  const cfg = hdtiltConfig();
+  const acct = await q.getHdtiltAccount(user.id);
+  if (acct && cfg) {
+    const token = auth.open(acct.access_token, user.id);
+    await hdtiltRevoke(cfg, token);
+  }
+  await q.deleteHdtiltAccount(user.id);
+  return respond(c, {
+    json: { ok: true },
+    redirectTo: `${HDTILT_SETTINGS_PATH}?hdtilt=disconnected#hdtilt`,
+  });
 });
 
 /* --------------------------------------------------------------- radio -- */
