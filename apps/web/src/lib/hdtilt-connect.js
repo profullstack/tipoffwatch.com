@@ -95,7 +95,9 @@ export function authorizeUrl(cfg, p) {
   u.searchParams.set('state', p.state);
   u.searchParams.set('code_challenge', p.challenge);
   u.searchParams.set('code_challenge_method', 'S256');
-  u.searchParams.set('scope', 'library');
+  // No scope param: hdtilt defines no scopes (it rejects an unknown one with
+  // "unknown scope"), and the token grants the owner their own /api/library
+  // regardless -- same as the hdtilt CLI, which sends none.
   return u.toString();
 }
 
