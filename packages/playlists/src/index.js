@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { liveChannels, loginFromM3uUrl } from '@profullstack/stream-providers/xtream';
 import { canSealFor, ensurePlaylistKey, open, openOrLocked, seal } from '@tipoff/auth';
 import { config } from '@tipoff/config';
 import * as q from '@tipoff/db/queries';
@@ -80,6 +81,50 @@ function humaniseFetchError(err) {
  */
 export const looksIpBlocked = (status) =>
   status === 403 || status === 429 || status === 451 || status > 599;
+
+/**
+ * Build an M3U from the Xtream API when the panel forbids the raw get.php.
+ *
+ * A growing number of panels answer get.php with a forbidding or vendor-custom
+ * code (4kmedia's is `884`) while still serving `player_api.php` -- the same
+ * channels behind a different door, to push their own app. We walk the API
+ * (live categories + streams) and hand the existing M3U parser the list it would
+ * have downloaded. The per-channel play URL is the standard `…/live/u/p/<id>.ts`,
+ * which the reader's player and our proxy already understand.
+ *
+ * Returned as a stream so it flows through spillToDisk like any other body. The
+ * API's own calls are direct-first, proxy-on-block, same as the get.php fetch.
+ */
+async function xtreamBodyStream(login) {
+  const headers = { 'user-agent': 'curl/8.5.0 (+https://tipoffwatch.com)' };
+  const fetchImpl = async (u) => {
+    let r = await fetch(u, { headers, signal: AbortSignal.timeout(60_000) });
+    if (!r.ok && looksIpBlocked(r.status) && config.sports.proxyUrl) {
+      r = await fetch(u, {
+        headers,
+        signal: AbortSignal.timeout(60_000),
+        proxy: config.sports.proxyUrl,
+      });
+    }
+    return r;
+  };
+  const channels = await liveChannels(login, { fetchImpl });
+  if (!channels.length) throw new Error('that line has no live channels');
+  const esc = (v) => String(v ?? '').replace(/"/g, '');
+  let m3u = '#EXTM3U\n';
+  for (const c of channels) {
+    const attrs = [
+      c.tvgId ? `tvg-id="${esc(c.tvgId)}"` : '',
+      c.chno != null ? `tvg-chno="${c.chno}"` : '',
+      c.logo ? `tvg-logo="${esc(c.logo)}"` : '',
+      `group-title="${esc(c.group)}"`,
+    ]
+      .filter(Boolean)
+      .join(' ');
+    m3u += `#EXTINF:-1 ${attrs},${c.name}\n${c.url}\n`;
+  }
+  return new Response(m3u).body;
+}
 
 export async function importPlaylist({ userId, playlistId = null, url, label, knownHash = null }) {
   if (!config.playlists.enabled) throw new Error('playlists are not configured');
@@ -213,18 +258,31 @@ export async function importPlaylist({ userId, playlistId = null, url, label, kn
       res.body?.cancel().catch(() => {});
       res = await pull(config.sports.proxyUrl);
     }
-    if (!res.ok) throw new Error(`the provider answered ${res.status}`);
 
-    // Only when an operator has actually set a ceiling. Checked before reading so
-    // that a wrong URL pointing at something huge costs one header round trip.
     const cap = config.playlists.maxBytes;
-    const len = Number(res.headers.get('content-length') ?? 0);
-    if (cap > 0 && len > cap) {
-      throw new Error(`that list is ${Math.round(len / 1e6)}MB, which is larger than we store`);
-    }
-    if (!res.body) throw new Error('the provider sent no body');
 
-    spilled = await spillToDisk(res.body, {
+    // What spillToDisk reads: normally the provider's body, but when the panel
+    // forbids the raw M3U (a block-like status on an Xtream get.php line) we build
+    // the same list from its player_api instead -- the channels behind a different
+    // door. Anything that is not an Xtream line keeps the honest status.
+    let body;
+    const apiLogin = !res.ok && looksIpBlocked(res.status) ? loginFromM3uUrl(url) : null;
+    if (apiLogin) {
+      res.body?.cancel().catch(() => {});
+      body = await xtreamBodyStream(apiLogin);
+    } else {
+      if (!res.ok) throw new Error(`the provider answered ${res.status}`);
+      // Only when an operator has actually set a ceiling. Checked before reading so
+      // that a wrong URL pointing at something huge costs one header round trip.
+      const len = Number(res.headers.get('content-length') ?? 0);
+      if (cap > 0 && len > cap) {
+        throw new Error(`that list is ${Math.round(len / 1e6)}MB, which is larger than we store`);
+      }
+      if (!res.body) throw new Error('the provider sent no body');
+      body = res.body;
+    }
+
+    spilled = await spillToDisk(body, {
       onChunk: (chunk) => {
         bytes += chunk.byteLength ?? chunk.length;
         // Throwing here abandons the download and removes the file. A provider
