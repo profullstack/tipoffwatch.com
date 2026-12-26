@@ -64,7 +64,9 @@ export function newPendingAuth(next) {
 }
 
 export function encodePending(p) {
-  return Buffer.from(JSON.stringify({ s: p.state, v: p.verifier, r: p.next })).toString('base64url');
+  return Buffer.from(JSON.stringify({ s: p.state, v: p.verifier, r: p.next })).toString(
+    'base64url',
+  );
 }
 
 export function decodePending(raw) {
@@ -110,7 +112,11 @@ export async function exchangeCode(cfg, code, verifier) {
   });
   const r = await fetch(`${cfg.issuer}/oauth/token`, {
     method: 'POST',
-    headers: { ...UA, 'content-type': 'application/x-www-form-urlencoded', accept: 'application/json' },
+    headers: {
+      ...UA,
+      'content-type': 'application/x-www-form-urlencoded',
+      accept: 'application/json',
+    },
     body,
     signal: AbortSignal.timeout(20_000),
   });
@@ -127,7 +133,11 @@ export async function refreshAccess(cfg, refreshToken) {
   });
   const r = await fetch(`${cfg.issuer}/oauth/token`, {
     method: 'POST',
-    headers: { ...UA, 'content-type': 'application/x-www-form-urlencoded', accept: 'application/json' },
+    headers: {
+      ...UA,
+      'content-type': 'application/x-www-form-urlencoded',
+      accept: 'application/json',
+    },
     body,
     signal: AbortSignal.timeout(20_000),
   });
@@ -141,7 +151,8 @@ export async function fetchLibrary(cfg, accessToken) {
     headers: { ...UA, authorization: `Bearer ${accessToken}`, accept: 'application/json' },
     signal: AbortSignal.timeout(30_000),
   });
-  if (r.status === 401) throw Object.assign(new Error('hdtilt session expired'), { code: 'expired' });
+  if (r.status === 401)
+    throw Object.assign(new Error('hdtilt session expired'), { code: 'expired' });
   if (!r.ok) throw new Error(`hdtilt library read failed (${r.status})`);
   return r.json();
 }
