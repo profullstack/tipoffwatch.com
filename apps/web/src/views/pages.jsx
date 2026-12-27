@@ -2871,6 +2871,11 @@ const LineCard = ({ line, first = false, lineCeiling, livePass }) => (
             Live TV pass
           </span>
         ) : null}
+        {line.fromHdtilt ? (
+          <span class="league-tag channel-tag" title="Mirrored from your hdtilt library">
+            hdtilt
+          </span>
+        ) : null}
       </h3>
       <p class="card-desc">
         {(line.channel_count ?? 0).toLocaleString('en-US')} channels
