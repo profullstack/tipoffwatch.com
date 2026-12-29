@@ -44,7 +44,15 @@ describe('llms.txt', () => {
   });
 
   test('points at the pages it promises', () => {
-    for (const path of ['/about', '/premium', '/contact', '/privacy', '/api/v1', '/feeds']) {
+    for (const path of [
+      '/about',
+      '/premium',
+      '/pricing',
+      '/contact',
+      '/privacy',
+      '/api/v1',
+      '/feeds',
+    ]) {
       expect(out).toContain(`${config.siteUrl}${path})`);
     }
   });

@@ -87,6 +87,7 @@ ${brand.name} covers ${scale}. Times are stored in UTC and shown in each reader'
 - [Browse by ${brand.words.category}](${url(href.category())}): every ${brand.words.category} and ${brand.words.collection} in the catalogue.
 - [About](${url('/about')}): what this is, where the data comes from, how reminders work, and what is free.
 - [Premium](${url('/premium')}): the paid tier and what it costs. Following, reminders and calendar feeds are not part of it -- those are free.
+- [Pricing](${url('/pricing')}): the price of the paid tier. Redirects to the Premium page.
 - [Contact](${url('/contact')}): how to reach us.
 - [Privacy](${url('/privacy')}): what is collected, why, and how to have it deleted.
 
