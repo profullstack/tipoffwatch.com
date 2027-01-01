@@ -172,6 +172,21 @@ async function isMember(user) {
 }
 
 /**
+ * Is this account paying us? Paying members see no ads; signed-out visitors and
+ * free accounts do. Premium counts, and so does a running live TV pass. If the
+ * plan cannot be read, the ad is left out rather than shown to somebody who paid.
+ */
+async function paysUs(user) {
+  try {
+    const [member, pass] = await Promise.all([isMember(user), live.activeLivePass(user.id)]);
+    return Boolean(member || pass);
+  } catch (err) {
+    console.error('[web] could not read the plan, showing no ad', err?.message ?? err);
+    return true;
+  }
+}
+
+/**
  * How far back this reader may read their own messages, in days.
  *
  * Null means "all of it". The window is a product decision and it is made HERE,
@@ -417,7 +432,13 @@ app.use('*', async (c, next) => {
   // partial index, and only for signed-in requests -- which are never cached, so
   // it cannot end up in a shared page.
   if (user) {
-    user.unread = await q.unreadMessageCount(user.id).catch(() => 0);
+    // `adFree` rides along the same way: <Ad user={user} /> reads it.
+    const [unread, adFree] = await Promise.all([
+      q.unreadMessageCount(user.id).catch(() => 0),
+      paysUs(user),
+    ]);
+    user.unread = unread;
+    user.adFree = adFree;
   }
   c.set('user', user);
   await next();

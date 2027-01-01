@@ -27,6 +27,20 @@ describe('the display ad', () => {
     expect(out.match(/<iframe/g)?.length).toBe(1);
   });
 
+  test('a paying member sees no ad; a visitor and a free account do', () => {
+    process.env.CRAWLPROOF_AD_SLOT = SLOT;
+    expect(Ad({ user: { id: '1', adFree: true } })).toBeNull();
+    expect(Ad({ user: { id: '1', adFree: false } })).not.toBeNull();
+    expect(Ad({ user: null })).not.toBeNull();
+  });
+
+  test('every placement says who is looking, and app.js decides it per request', async () => {
+    const root = new URL('../apps/web/src/', import.meta.url).pathname;
+    const pages = await readFile(`${root}views/pages.jsx`, 'utf8');
+    for (const tag of pages.match(/<Ad[\s/>][^>]*>/g)) expect(tag).toContain('user={user}');
+    expect(await readFile(`${root}app.js`, 'utf8')).toContain('user.adFree = adFree');
+  });
+
   test('the CSP admits the frame and nothing wider', () => {
     expect(buildPolicy()).toContain('frame-src https://crawlproof.com');
     expect(buildPolicy()).not.toContain("'unsafe-inline'");

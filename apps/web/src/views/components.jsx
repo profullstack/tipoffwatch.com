@@ -665,9 +665,12 @@ export const TeamRow = ({ team, user, next }) => (
  * CSS hiding one would bill two impressions for one reader, so it is one unit,
  * one format. It carries its own "Sponsored" mark, so no label is added here.
  * No theme is passed: the frame answers prefers-color-scheme itself.
+ *
+ * A paying member gets none: pass the page's `user`, whose `adFree` app.js sets
+ * once per request.
  */
-export const Ad = ({ format = 'text_link' }) => {
-  if (!config.ads.enabled) return null;
+export const Ad = ({ format = 'text_link', user }) => {
+  if (!config.ads.enabled || user?.adFree) return null;
   const src = `${config.ads.origin}/api/ads/frame?slot=${encodeURIComponent(config.ads.slot)}&format=${encodeURIComponent(format)}`;
   return (
     <aside class={`ad ad-${format}`} aria-label="Advertisement" data-cp-ad="">
