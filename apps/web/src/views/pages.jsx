@@ -2109,7 +2109,7 @@ export const EventPage = ({
       {/* A seam after the fixture's facts and its story, with the watch options,
           follow and comments still below: in the page, never at the bottom
           pressed against the footer. */}
-      <Ad />
+      <Ad user={user} />
 
       <BroadcastMarkets
         event={event}
